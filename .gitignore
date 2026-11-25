@@ -1,0 +1,52 @@
+# Gradle
+.gradle/
+**/build/
+.gradle-cache/
+
+# Kotlin
+.kotlin/
+
+# Android local configuration
+local.properties
+
+# IDE
+.idea/
+*.iml
+
+# Signing credentials
+*.jks
+*.keystore
+keystore.properties
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# Temporary files
+.tmp/
+tmp/
+__pycache__/
+*.pyc
+
+# Historical backups
+*.bak
+backup-*/
+backup-ekspor-*/
+
+# Experimental root-level scripts
+/*.py
+
+# Old source snapshots
+/MainActivity-layar-lama.kt
+/MainActivity.awal.kt
+
+# OS files
+.DS_Store
+Thumbs.db
+/backup-*
+
+# Backup variants
+*.bak-*
+*.backup*
+*.backup-*
