@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.bluetooth.BluetoothSocket
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothManager
 import android.Manifest
 import android.app.AlertDialog
 import android.os.Bundle
@@ -27,9 +28,8 @@ import android.graphics.Paint
 import android.graphics.Canvas
 import android.graphics.Bitmap
 import android.content.Intent
-import android.os.Environment
-import android.provider.MediaStore
-import android.content.ContentValues
+import java.io.InputStream
+import java.security.MessageDigest
 import java.text.NumberFormat
 import java.util.Locale
 
@@ -81,6 +81,8 @@ class MainActivity : Activity() {
     private var namaToko = ""
     private var fileEksporTertunda: File? = null
     private var fileStrukTertunda: File? = null
+    private var fileBackupTertunda: File? = null
+    private var hashBackupTertunda: String? = null
 
     private var periodeLaporanHari = 7
     private var periodeLaporanJenis = "HARI"
@@ -151,31 +153,14 @@ class MainActivity : Activity() {
 
     private fun awalHariOperasional(waktu: Long = System.currentTimeMillis()): Long {
         val jamReset = penyimpanan.getInt("jam_reset_operasional", 0)
-            .coerceIn(0, 23)
         val menitReset = penyimpanan.getInt("menit_reset_operasional", 0)
-            .coerceIn(0, 59)
-
-        val kalender = java.util.Calendar.getInstance()
-        kalender.timeInMillis = waktu
-        kalender.set(java.util.Calendar.HOUR_OF_DAY, jamReset)
-        kalender.set(java.util.Calendar.MINUTE, menitReset)
-        kalender.set(java.util.Calendar.SECOND, 0)
-        kalender.set(java.util.Calendar.MILLISECOND, 0)
-
-        if (waktu < kalender.timeInMillis) {
-            kalender.add(java.util.Calendar.DAY_OF_MONTH, -1)
-        }
-
-        return kalender.timeInMillis
+        return KasirCalculations.awalHariOperasional(waktu, jamReset, menitReset)
     }
 
     private fun akhirHariOperasional(waktu: Long = System.currentTimeMillis()): Long {
-        val awal = awalHariOperasional(waktu)
-        val kalender = java.util.Calendar.getInstance()
-        kalender.timeInMillis = awal
-        kalender.add(java.util.Calendar.DAY_OF_MONTH, 1)
-        kalender.add(java.util.Calendar.MILLISECOND, -1)
-        return kalender.timeInMillis
+        val jamReset = penyimpanan.getInt("jam_reset_operasional", 0)
+        val menitReset = penyimpanan.getInt("menit_reset_operasional", 0)
+        return KasirCalculations.akhirHariOperasional(waktu, jamReset, menitReset)
     }
 
     private fun ambilTransaksiPeriode(): List<TransaksiDatabase> {
@@ -395,14 +380,43 @@ class MainActivity : Activity() {
 
     private var pesanErrorFolder = ""
 
-    private fun buatFolderPenyimpananPublik(): Boolean {
+    private fun folderPenyimpananAplikasi(): File {
+        val basis = getExternalFilesDir(null) ?: filesDir
+        return File(basis, "Kasir Universal")
+    }
+
+    private fun jalankanDiUiJikaAktif(aksi: () -> Unit) {
+        runOnUiThread {
+            if (!isFinishing && !isDestroyed) {
+                aksi()
+            }
+        }
+    }
+
+    private fun adapterBluetooth(): BluetoothAdapter? {
+        val manager = getSystemService(BluetoothManager::class.java)
+        return manager?.adapter
+    }
+
+    private fun sha256Stream(input: InputStream): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buffer = ByteArray(8192)
+        while (true) {
+            val terbaca = input.read(buffer)
+            if (terbaca < 0) break
+            if (terbaca > 0) digest.update(buffer, 0, terbaca)
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    private fun sha256File(file: File): String =
+        file.inputStream().use { sha256Stream(it) }
+
+    private fun buatFolderPenyimpananAplikasi(): Boolean {
         pesanErrorFolder = ""
 
         return try {
-            val utama = File(
-                Environment.getExternalStorageDirectory(),
-                "Kasir Universal"
-            )
+            val utama = folderPenyimpananAplikasi()
 
             val daftarFolder = listOf(
                 utama,
@@ -438,14 +452,11 @@ class MainActivity : Activity() {
             throw IllegalStateException("File ekspor tidak ditemukan atau kosong")
         }
 
-        if (!buatFolderPenyimpananPublik()) {
+        if (!buatFolderPenyimpananAplikasi()) {
             throw IllegalStateException(pesanErrorFolder)
         }
 
-        val akar = File(
-            Environment.getExternalStorageDirectory(),
-            "Kasir Universal"
-        )
+        val akar = folderPenyimpananAplikasi()
         val folderTujuan = File(akar, subfolder)
 
         if (!folderTujuan.exists() && !folderTujuan.mkdirs()) {
@@ -469,44 +480,17 @@ class MainActivity : Activity() {
     }
 
     private fun mintaIzinFolderJikaPerlu() {
-        if (android.os.Build.VERSION.SDK_INT >= 30 &&
-            !Environment.isExternalStorageManager()
-        ) {
-            AlertDialog.Builder(this)
-                .setTitle(terjemahUi("Izin Penyimpanan"))
-                .setMessage(
-                    "Kasir Universal memerlukan izin akses semua file " +
-                    "untuk membuat folder /sdcard/Kasir Universal/."
-                )
-                .setPositiveButton("Buka Pengaturan") { _, _ ->
-                    try {
-                        val intent = Intent(
-                            android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
-                            Uri.parse("package:$packageName")
-                        )
-                        startActivity(intent)
-                    } catch (_: Exception) {
-                        startActivity(
-                            Intent(android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
-                        )
-                    }
-                }
-                .setNegativeButton("Nanti", null)
-                .show()
-        }
+        // SAF dan folder khusus aplikasi tidak memerlukan izin all-files access.
+        buatFolderPenyimpananAplikasi()
     }
 
     private fun prosesFolderSetelahIzin() {
-        if (android.os.Build.VERSION.SDK_INT < 30 ||
-            Environment.isExternalStorageManager()
-        ) {
-            if (!buatFolderPenyimpananPublik()) {
-                Toast.makeText(
-                    this,
-                    "Folder gagal dibuat: $pesanErrorFolder",
-                    Toast.LENGTH_LONG
-                ).show()
-            }
+        if (!buatFolderPenyimpananAplikasi()) {
+            Toast.makeText(
+                this,
+                "Folder aplikasi gagal dibuat: $pesanErrorFolder",
+                Toast.LENGTH_LONG
+            ).show()
         }
     }
 
@@ -555,12 +539,21 @@ class MainActivity : Activity() {
             .show()
     }
 
+    private fun simpanSesiLogin(aktif: Boolean) {
+        penyimpanan.edit()
+            .putBoolean("sesi_login_aktif", aktif)
+            .apply()
+    }
+
     private fun lanjutkanAlurAwal() {
         if (akunLokal.sudahTerdaftar()) {
-            if (penyimpanan.getBoolean("login_aktif", true)) {
-                tampilkanLogin()
-            } else {
+            val loginAktif = penyimpanan.getBoolean("login_aktif", true)
+            val sesiLoginAktif = penyimpanan.getBoolean("sesi_login_aktif", false)
+
+            if (!loginAktif || sesiLoginAktif) {
                 masukKeKasir()
+            } else {
+                tampilkanLogin()
             }
         } else {
             tampilkanPilihanAkun()
@@ -665,8 +658,8 @@ class MainActivity : Activity() {
                     else -> {
                         if (akunLokal.daftar(user, pass)) {
                             dialog.dismiss()
-                            val tersimpan = simpanCatatanAkun(user, pass)
-                            tampilkanHasilPendaftaran(user, pass, tersimpan)
+                            val tersimpan = simpanCatatanAkun(user)
+                            tampilkanHasilPendaftaran(user, tersimpan)
                         } else {
                             Toast.makeText(this, "Pendaftaran gagal.", Toast.LENGTH_LONG).show()
                         }
@@ -677,38 +670,22 @@ class MainActivity : Activity() {
         dialog.show()
     }
 
-    private fun simpanCatatanAkun(username: String, password: String): Boolean {
+    private fun simpanCatatanAkun(username: String): Boolean {
         val isi = """
             INFORMASI AKUN KASIR UNIVERSAL
             ==============================
             Username: $username
-            Password: $password
 
-            Simpan file ini di tempat aman.
-            Jangan bagikan kepada orang lain.
+            Password tidak disimpan dalam file ini.
+            Simpan password di password manager atau catatan aman pribadi.
+            Jangan bagikan password kepada orang lain.
         """.trimIndent()
 
         return try {
-            if (android.os.Build.VERSION.SDK_INT >= 29) {
-                val values = ContentValues().apply {
-                    put(MediaStore.MediaColumns.DISPLAY_NAME, "Info-Akun-Kasir-Universal.txt")
-                    put(MediaStore.MediaColumns.MIME_TYPE, "text/plain")
-                    put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
-                }
-                val uri = contentResolver.insert(
-                    MediaStore.Downloads.EXTERNAL_CONTENT_URI,
-                    values
-                ) ?: return false
-
-                contentResolver.openOutputStream(uri)?.use {
-                    it.write(isi.toByteArray(Charsets.UTF_8))
-                } ?: return false
-                true
-            } else {
-                val folder = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: return false
-                File(folder, "Info-Akun-Kasir-Universal.txt").writeText(isi, Charsets.UTF_8)
-                true
-            }
+            val folder = File(folderPenyimpananAplikasi(), "Akun")
+            if (!folder.exists() && !folder.mkdirs()) return false
+            File(folder, "Info-Akun-Kasir-Universal.txt").writeText(isi, Charsets.UTF_8)
+            true
         } catch (_: Exception) {
             false
         }
@@ -716,61 +693,24 @@ class MainActivity : Activity() {
 
 
     private fun perbaruiCatatanAkun(
-        username: String,
-        password: String
+        username: String
     ): Boolean {
         val isi = """
             INFORMASI AKUN KASIR UNIVERSAL
             ==============================
             Username: $username
-            Password: $password
 
-            Simpan file ini di tempat aman.
-            Jangan bagikan kepada orang lain.
+            Password tidak disimpan dalam file ini.
+            Simpan password di password manager atau catatan aman pribadi.
+            Jangan bagikan password kepada orang lain.
         """.trimIndent()
 
         return try {
-            if (android.os.Build.VERSION.SDK_INT >= 29) {
-                val namaFile = "Info-Akun-Kasir-Universal.txt"
-                val relativePath = Environment.DIRECTORY_DOWNLOADS + "/"
-
-                val resolver = contentResolver
-                var uriFile: Uri? = null
-
-                resolver.query(
-                    MediaStore.Downloads.EXTERNAL_CONTENT_URI,
-                    arrayOf(MediaStore.MediaColumns._ID),
-                    "${MediaStore.MediaColumns.DISPLAY_NAME}=? AND ${MediaStore.MediaColumns.RELATIVE_PATH}=?",
-                    arrayOf(namaFile, relativePath),
-                    null
-                )?.use { cursor ->
-                    if (cursor.moveToFirst()) {
-                        val id = cursor.getLong(
-                            cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
-                        )
-                        uriFile = android.content.ContentUris.withAppendedId(
-                            MediaStore.Downloads.EXTERNAL_CONTENT_URI,
-                            id
-                        )
-                    }
-                }
-
-                if (uriFile == null) {
-                    return simpanCatatanAkun(username, password)
-                }
-
-                resolver.openOutputStream(uriFile!!, "wt")?.use {
-                    it.write(isi.toByteArray(Charsets.UTF_8))
-                } ?: return false
-
-                true
-            } else {
-                val folder = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
-                    ?: return false
-                File(folder, "Info-Akun-Kasir-Universal.txt")
-                    .writeText(isi, Charsets.UTF_8)
-                true
-            }
+            val folder = File(folderPenyimpananAplikasi(), "Akun")
+            if (!folder.exists() && !folder.mkdirs()) return false
+            File(folder, "Info-Akun-Kasir-Universal.txt")
+                .writeText(isi, Charsets.UTF_8)
+            true
         } catch (_: Exception) {
             false
         }
@@ -778,13 +718,12 @@ class MainActivity : Activity() {
 
     private fun tampilkanHasilPendaftaran(
         username: String,
-        password: String,
         fileTersimpan: Boolean
     ) {
         val pesan = if (fileTersimpan) {
-            "Akun berhasil dibuat. Catatan username dan password disimpan di Download. Simpan file tersebut baik-baik."
+            "Akun berhasil dibuat. Catatan username disimpan di folder aplikasi. Password tidak disimpan oleh aplikasi; simpan password di password manager atau catatan aman pribadi."
         } else {
-            "Akun berhasil dibuat, tetapi file otomatis gagal disimpan. Catat informasi ini di tempat aman.\n\nUsername: $username\nPassword: $password"
+            "Akun berhasil dibuat, tetapi file catatan username gagal disimpan. Simpan password di password manager atau catatan aman pribadi; aplikasi tidak menyimpan password dalam file."
         }
 
         AlertDialog.Builder(this)
@@ -792,6 +731,7 @@ class MainActivity : Activity() {
             .setMessage(pesan)
             .setCancelable(false)
             .setPositiveButton("LANJUT") { _, _ ->
+                simpanSesiLogin(true)
                 namaToko = penyimpanan.getString("nama_toko", "") ?: ""
                 if (namaToko.isBlank()) tampilkanSambutan()
                 else masukKeKasir()
@@ -824,10 +764,32 @@ class MainActivity : Activity() {
                     )
                 ) {
                     password.text.clear()
+                    simpanSesiLogin(true)
                     masukKeKasir()
                 } else {
                     password.error = "Username atau password salah"
                 }
+            }
+        })
+        konten.addView(Button(this).apply {
+            text = "LUPA PASSWORD? RESET AKUN"
+            textSize = 16f
+            setOnClickListener {
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle(terjemahUi("Reset Akun?"))
+                    .setMessage(
+                        terjemahUi(
+                            "Username dan password lama akan dihapus agar kamu bisa daftar ulang. " +
+                            "Data produk, stok, transaksi, dan pengaturan toko tetap tersimpan."
+                        )
+                    )
+                    .setNegativeButton("BATAL", null)
+                    .setPositiveButton("RESET AKUN") { _, _ ->
+                        akunLokal.resetAkun()
+                        simpanSesiLogin(false)
+                        tampilkanPilihanAkun()
+                    }
+                    .show()
             }
         })
     }
@@ -1016,7 +978,7 @@ class MainActivity : Activity() {
                     null,
                     if (halamanAktif == nama ||
                         (nama == "Manajemen" && halamanAktif == "Laporan")
-                    ) 1 else 0
+                    ) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL
                 )
             })
 
@@ -1171,7 +1133,7 @@ class MainActivity : Activity() {
             text = terjemahUi(teks)
             textSize = 24f
             setTextColor(warnaTeks)
-            setTypeface(null, 1)
+            setTypeface(null, android.graphics.Typeface.BOLD)
         })
 
         konten.addView(TextView(this).apply {
@@ -1411,7 +1373,7 @@ class MainActivity : Activity() {
             text = "Daftar Produk (${produk.size})"
             textSize = 19f
             setTextColor(warnaTeks)
-            setTypeface(null, 1)
+            setTypeface(null, android.graphics.Typeface.BOLD)
             setPadding(0, 0, 0, dp(12))
         })
 
@@ -1447,7 +1409,7 @@ class MainActivity : Activity() {
                     text = item.nama
                     textSize = 15f
                     setTextColor(warnaTeks)
-                    setTypeface(null, 1)
+                    setTypeface(null, android.graphics.Typeface.BOLD)
                     maxLines = 2
                     minHeight = dp(30)
                 })
@@ -1552,7 +1514,7 @@ class MainActivity : Activity() {
             text = "KERANJANG BELANJA"
             textSize = 19f
             setTextColor(warnaTeks)
-            setTypeface(null, 1)
+            setTypeface(null, android.graphics.Typeface.BOLD)
             setPadding(0, dp(18), 0, dp(10))
         })
 
@@ -1609,7 +1571,7 @@ class MainActivity : Activity() {
                     maxLines = 1
                     ellipsize = android.text.TextUtils.TruncateAt.END
                     setTextColor(warnaTeks)
-                    setTypeface(null, 1)
+                    setTypeface(null, android.graphics.Typeface.BOLD)
                 })
                 identitas.addView(TextView(this).apply {
                     text = "${satuan.namaSatuan} · ${rupiah.format(satuan.hargaJual)}"
@@ -1620,7 +1582,7 @@ class MainActivity : Activity() {
                     text = rupiah.format(subtotal)
                     textSize = 12f
                     setTextColor(warnaUtama)
-                    setTypeface(null, 1)
+                    setTypeface(null, android.graphics.Typeface.BOLD)
                 })
                 kartuItem.addView(identitas)
 
@@ -1701,7 +1663,7 @@ class MainActivity : Activity() {
             text = "SUBTOTAL: ${rupiah.format(total)}"
             textSize = 23f
             setTextColor(warnaUtama)
-            setTypeface(null, 1)
+            setTypeface(null, android.graphics.Typeface.BOLD)
             setPadding(0, dp(16), 0, dp(12))
         })
 
@@ -1764,7 +1726,7 @@ class MainActivity : Activity() {
 
                         val teksBayar = inputBayar.text.toString().trim()
                         val bayar = if (teksBayar.isEmpty()) {
-                            0L
+                            totalAkhir
                         } else {
                             teksBayar.toLongOrNull()
                         }
@@ -1835,7 +1797,7 @@ class MainActivity : Activity() {
                             (if (diskon > 0) "Diskon: ${rupiah.format(diskon)}\n" else "") +
                             "Total: ${rupiah.format(hasil.total)}\n" +
                                             "Uang diterima: ${rupiah.format(bayar)}\n" +
-                                            (if (bayar == 0L) {
+                                            (if (bayar == 0L && hasil.total > 0L) {
                                                 "Status: PEMBAYARAN TIDAK DIINPUT\n"
                                             } else {
                                                 "Status: LUNAS\n"
@@ -1951,7 +1913,7 @@ class MainActivity : Activity() {
             item.addView(TextView(this).apply {
                 text = mutasi.namaProduk
                 textSize = 16f
-                setTypeface(null, 1)
+                setTypeface(null, android.graphics.Typeface.BOLD)
                 setTextColor(warnaTeks)
             })
 
@@ -1959,7 +1921,7 @@ class MainActivity : Activity() {
             item.addView(TextView(this).apply {
                 text = "${if (masuk) "+" else "-"}${mutasi.jumlah} ${mutasi.namaSatuan} • ${mutasi.jenis}"
                 textSize = 15f
-                setTypeface(null, 1)
+                setTypeface(null, android.graphics.Typeface.BOLD)
                 setTextColor(if (masuk) Color.rgb(46, 125, 50) else Color.rgb(198, 40, 40))
             })
 
@@ -2022,7 +1984,7 @@ class MainActivity : Activity() {
         header.addView(TextView(this).apply {
             text = "RIWAYAT TRANSAKSI"
             textSize = 20f
-            setTypeface(null, 1)
+            setTypeface(null, android.graphics.Typeface.BOLD)
             setTextColor(if (temaGelap) warnaTeks else Color.BLACK)
             layoutParams = LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
@@ -2077,7 +2039,7 @@ class MainActivity : Activity() {
                 "ARSIP HARI OPERASIONAL"
             }
             textSize = 13f
-            setTypeface(null, 1)
+            setTypeface(null, android.graphics.Typeface.BOLD)
             setTextColor(warnaUtama)
             setPadding(0, dp(12), 0, dp(4))
         })
@@ -2087,7 +2049,7 @@ class MainActivity : Activity() {
                 java.util.Date(hariDipilih.tanggalMulai)
             )
             textSize = 19f
-            setTypeface(null, 1)
+            setTypeface(null, android.graphics.Typeface.BOLD)
             setTextColor(if (temaGelap) warnaTeks else Color.BLACK)
         })
 
@@ -2117,7 +2079,7 @@ class MainActivity : Activity() {
             kartu.addView(TextView(this).apply {
                 text = transaksi.nomor
                 textSize = 16f
-                setTypeface(null, 1)
+                setTypeface(null, android.graphics.Typeface.BOLD)
                 setTextColor(if (temaGelap) warnaTeks else Color.BLACK)
             })
 
@@ -2204,7 +2166,7 @@ class MainActivity : Activity() {
         val labelBulan = TextView(this).apply {
             gravity = Gravity.CENTER
             textSize = 17f
-            setTypeface(null, 1)
+            setTypeface(null, android.graphics.Typeface.BOLD)
             setTextColor(if (temaGelap) warnaTeks else Color.BLACK)
             layoutParams = LinearLayout.LayoutParams(
                 0, dp(48), 1f
@@ -2247,7 +2209,7 @@ class MainActivity : Activity() {
                     text = nama
                     textSize = 11f
                     gravity = Gravity.CENTER
-                    setTypeface(null, 1)
+                    setTypeface(null, android.graphics.Typeface.BOLD)
                     setTextColor(if (temaGelap) warnaSekunder else Color.DKGRAY)
                     layoutParams = LinearLayout.LayoutParams(
                         0, dp(34), 1f
@@ -2434,7 +2396,7 @@ class MainActivity : Activity() {
                 })
             textSize = 15f
             setTextColor(warnaTeks)
-            setTypeface(null, 1)
+            setTypeface(null, android.graphics.Typeface.BOLD)
             setPadding(0, dp(12), 0, dp(4))
         })
 
@@ -2650,85 +2612,69 @@ class MainActivity : Activity() {
     }
 
     private fun buatBackupDatabase() {
-        val sumber = getDatabasePath("kasir.db")
-        val snapshot = File(cacheDir, "backup-snapshot-${System.currentTimeMillis()}.db")
-        var berhasil = false
-        var pesanError: String? = null
-        var pesanPemulihan: String? = null
+        Toast.makeText(
+            this,
+            "Menyiapkan backup database...",
+            Toast.LENGTH_SHORT
+        ).show()
 
-        try {
-            if (!sumber.exists() || sumber.length() == 0L) {
-                throw Exception("Database aktif tidak ditemukan atau kosong.")
-            }
-
-            database.close()
-
-            val dbBaca = android.database.sqlite.SQLiteDatabase.openDatabase(
-                sumber.absolutePath,
-                null,
-                android.database.sqlite.SQLiteDatabase.OPEN_READWRITE
-            )
+        Thread {
+            val sumber = getDatabasePath("kasir.db")
+            val snapshot = File(cacheDir, "backup-snapshot-${System.currentTimeMillis()}.db")
 
             try {
+                if (!sumber.exists() || sumber.length() == 0L) {
+                    throw Exception("Database aktif tidak ditemukan atau kosong.")
+                }
+
                 val pathAman = snapshot.absolutePath.replace("'", "''")
-                dbBaca.execSQL("VACUUM INTO '$pathAman'")
-            } finally {
-                dbBaca.close()
-            }
+                database.writableDatabase.execSQL("VACUUM INTO '$pathAman'")
 
-            if (!snapshot.exists() || snapshot.length() == 0L) {
-                throw Exception("Snapshot database gagal dibuat.")
-            }
+                if (!snapshot.exists() || snapshot.length() == 0L) {
+                    throw Exception("Snapshot database gagal dibuat.")
+                }
 
-            val waktu = java.text.SimpleDateFormat(
-                "yyyyMMdd-HHmmss-SSS",
-                Locale.US
-            ).format(java.util.Date())
+                validasiDatabasePulihan(snapshot, harusVersiTerbaru = true)
+                val hash = sha256File(snapshot)
 
-            val namaFile = "kasir-$waktu.db"
-            val akar = File(
-                Environment.getExternalStorageDirectory(),
-                "Kasir Universal"
-            )
+                val waktu = java.text.SimpleDateFormat(
+                    "yyyyMMdd-HHmmss-SSS",
+                    Locale.US
+                ).format(java.util.Date())
+                val namaFile = "kasir-$waktu.db"
 
-            salinSnapshotKe(snapshot, File(akar, "Database"), namaFile)
-            salinSnapshotKe(snapshot, File(akar, "Backup"), namaFile)
-
-            berhasil = true
-
-        } catch (e: Exception) {
-            pesanError = e.javaClass.simpleName + ": " +
-                (e.message ?: "Tidak ada detail error")
-        } finally {
-            snapshot.delete()
-
-            try {
-                database = DatabaseHelper(this)
-                database.writableDatabase
+                jalankanDiUiJikaAktif {
+                    try {
+                        fileBackupTertunda = snapshot
+                        hashBackupTertunda = hash
+                        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                            addCategory(Intent.CATEGORY_OPENABLE)
+                            type = "application/octet-stream"
+                            putExtra(Intent.EXTRA_TITLE, namaFile)
+                        }
+                        startActivityForResult(intent, 904)
+                    } catch (e: Exception) {
+                        fileBackupTertunda = null
+                        hashBackupTertunda = null
+                        snapshot.delete()
+                        Toast.makeText(
+                            this,
+                            "Gagal membuka penyimpanan backup: ${e.message}",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
             } catch (e: Exception) {
-                pesanPemulihan = e.message ?: e.javaClass.simpleName
+                snapshot.delete()
+                jalankanDiUiJikaAktif {
+                    Toast.makeText(
+                        this,
+                        "Backup gagal: ${e.javaClass.simpleName}: ${e.message ?: "Tidak ada detail error"}",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
             }
-        }
-
-        when {
-            pesanPemulihan != null -> Toast.makeText(
-                this,
-                "PERHATIAN: Database gagal dibuka kembali: $pesanPemulihan",
-                Toast.LENGTH_LONG
-            ).show()
-
-            berhasil -> Toast.makeText(
-                this,
-                "Backup database berhasil disimpan di Database dan Backup.",
-                Toast.LENGTH_LONG
-            ).show()
-
-            else -> Toast.makeText(
-                this,
-                "Backup gagal: ${pesanError ?: "Tidak diketahui"}",
-                Toast.LENGTH_LONG
-            ).show()
-        }
+        }.start()
     }
 
     private fun pilihFileDatabase() {
@@ -3128,10 +3074,7 @@ class MainActivity : Activity() {
                 throw Exception("Backup pengaman database gagal dibuat.")
             }
 
-            val akar = File(
-                Environment.getExternalStorageDirectory(),
-                "Kasir Universal"
-            )
+            val akar = folderPenyimpananAplikasi()
 
             salinSnapshotKe(
                 snapshot,
@@ -3165,13 +3108,15 @@ class MainActivity : Activity() {
             jurnal.delete()
 
             // File database lama dipertahankan sebagai pengaman rollback.
-            Toast.makeText(
-                this,
-                "Database berhasil dipulihkan. Akun lokal tetap aman.",
-                Toast.LENGTH_LONG
-            ).show()
+            jalankanDiUiJikaAktif {
+                Toast.makeText(
+                    this,
+                    "Database berhasil dipulihkan. Akun lokal tetap aman.",
+                    Toast.LENGTH_LONG
+                ).show()
 
-            tampilkanPengaturan()
+                tampilkanPengaturan()
+            }
 
         } catch (e: Exception) {
             var pesanRollback: String? = null
@@ -3222,7 +3167,9 @@ class MainActivity : Activity() {
                     "Pemulihan gagal: ${e.message ?: e.javaClass.simpleName}"
             }
 
-            Toast.makeText(this, pesan, Toast.LENGTH_LONG).show()
+            jalankanDiUiJikaAktif {
+                Toast.makeText(this, pesan, Toast.LENGTH_LONG).show()
+            }
 
         } finally {
             fileBaru.delete()
@@ -3245,7 +3192,7 @@ class MainActivity : Activity() {
         konten.addView(TextView(this).apply {
             text = "TAMPILAN APLIKASI"
             textSize = 16f
-            setTypeface(null, 1)
+            setTypeface(null, android.graphics.Typeface.BOLD)
             setTextColor(warnaTeks)
             setPadding(0, dp(18), 0, dp(8))
         })
@@ -3283,7 +3230,7 @@ class MainActivity : Activity() {
         konten.addView(TextView(this).apply {
             text = "PRINTER STRUK"
             textSize = 16f
-            setTypeface(null, 1)
+            setTypeface(null, android.graphics.Typeface.BOLD)
             setTextColor(warnaTeks)
             setPadding(0, dp(20), 0, dp(8))
         })
@@ -3293,7 +3240,7 @@ class MainActivity : Activity() {
             "Belum ada printer yang dipilih"
         } else {
             try {
-                val adapter = BluetoothAdapter.getDefaultAdapter()
+                val adapter = adapterBluetooth()
                 val perangkat = if (android.os.Build.VERSION.SDK_INT < 31 ||
                     checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
                 ) adapter?.bondedDevices?.firstOrNull { it.address == alamatPrinterStruk } else null
@@ -3338,7 +3285,7 @@ class MainActivity : Activity() {
         konten.addView(TextView(this).apply {
             text = "AKUN PEMILIK"
             textSize = 16f
-            setTypeface(null, 1)
+            setTypeface(null, android.graphics.Typeface.BOLD)
             setTextColor(if (temaGelap) warnaTeks else Color.BLACK)
             setPadding(0, dp(18), 0, dp(8))
         })
@@ -3385,7 +3332,8 @@ class MainActivity : Activity() {
                     "Aplikasi akan langsung masuk ke Kasir saat dibuka. " +
                     "Username dan password tetap tersimpan."
                 } else {
-                    "Aplikasi akan meminta username dan password setiap dibuka."
+                    "Aplikasi akan meminta login setelah logout. " +
+                    "Setelah login berhasil, sesi tetap aktif saat aplikasi dibuka lagi."
                 }
 
                 AlertDialog.Builder(this@MainActivity)
@@ -3394,6 +3342,7 @@ class MainActivity : Activity() {
                     .setPositiveButton("YA, LANJUTKAN") { _, _ ->
                         penyimpanan.edit()
                             .putBoolean("login_aktif", !loginAktif)
+                            .putBoolean("sesi_login_aktif", loginAktif)
                             .apply()
 
                         Toast.makeText(
@@ -3421,7 +3370,7 @@ class MainActivity : Activity() {
         konten.addView(TextView(this).apply {
             text = "DATA DAN CADANGAN"
             textSize = 16f
-            setTypeface(null, 1)
+            setTypeface(null, android.graphics.Typeface.BOLD)
             setTextColor(if (temaGelap) warnaTeks else Color.BLACK)
             setPadding(0, dp(20), 0, dp(8))
         })
@@ -3470,7 +3419,7 @@ class MainActivity : Activity() {
         konten.addView(TextView(this).apply {
             text = "JAM PERGANTIAN HARI OPERASIONAL"
             textSize = 15f
-            setTypeface(null, 1)
+            setTypeface(null, android.graphics.Typeface.BOLD)
             setTextColor(if (temaGelap) warnaTeks else Color.BLACK)
             setPadding(0, dp(20), 0, dp(8))
         })
@@ -3479,7 +3428,7 @@ class MainActivity : Activity() {
             text = "Jam reset saat ini: $formatJam"
             textSize = 20f
             setTextColor(warnaUtama)
-            setTypeface(null, 1)
+            setTypeface(null, android.graphics.Typeface.BOLD)
             setPadding(0, dp(8), 0, dp(12))
         }
         konten.addView(teksJam)
@@ -3646,14 +3595,14 @@ class MainActivity : Activity() {
                     !akunLokal.gantiUsername(user, pass) ->
                         passwordLama.error = "Password saat ini salah"
                     else -> {
-                        val catatanTerbarui = perbaruiCatatanAkun(user, pass)
+                        val catatanTerbarui = perbaruiCatatanAkun(user)
                         dialog.dismiss()
                         Toast.makeText(
                             this,
                             if (catatanTerbarui) {
                                 "Username berhasil diganti. Catatan akun diperbarui."
                             } else {
-                                "Username berhasil diganti, tetapi catatan TXT gagal diperbarui. Periksa file Download."
+                                "Username berhasil diganti, tetapi catatan TXT gagal diperbarui. Periksa folder aplikasi."
                             },
                             Toast.LENGTH_LONG
                         ).show()
@@ -3709,8 +3658,7 @@ class MainActivity : Activity() {
                         passwordLama.error = "Password lama salah"
                     else -> {
                         val catatanTerbarui = perbaruiCatatanAkun(
-                            akunLokal.ambilUsername(),
-                            baru
+                            akunLokal.ambilUsername()
                         )
                         dialog.dismiss()
                         Toast.makeText(
@@ -3718,7 +3666,7 @@ class MainActivity : Activity() {
                             if (catatanTerbarui) {
                                 "Password berhasil diganti. Catatan akun diperbarui."
                             } else {
-                                "Password berhasil diganti, tetapi catatan TXT gagal diperbarui. Periksa file Download."
+                                "Password berhasil diganti, tetapi catatan TXT gagal diperbarui. Periksa folder aplikasi."
                             },
                             Toast.LENGTH_LONG
                         ).show()
@@ -3735,6 +3683,7 @@ class MainActivity : Activity() {
             .setMessage(terjemahUi("Keluar dari akun Kasir Universal?"))
             .setNegativeButton("BATAL", null)
             .setPositiveButton("LOGOUT") { _, _ ->
+                simpanSesiLogin(false)
                 riwayatNavigasi.clear()
                 halamanSubAktif = false
                 halamanAktif = "Kasir"
@@ -3836,7 +3785,7 @@ class MainActivity : Activity() {
         konten.addView(TextView(this).apply {
             text = "PILIH PERIODE LAPORAN"
             textSize = 14f
-            setTypeface(null, 1)
+            setTypeface(null, android.graphics.Typeface.BOLD)
             setTextColor(warnaSekunder)
             setPadding(0, dp(12), 0, dp(4))
         })
@@ -3961,7 +3910,7 @@ class MainActivity : Activity() {
             ringkasan.addView(TextView(this).apply {
                 text = nilai
                 textSize = if (besar) 24f else 20f
-                setTypeface(null, 1)
+                setTypeface(null, android.graphics.Typeface.BOLD)
                 setTextColor(warnaTeks)
                 setPadding(0, dp(2), 0, dp(10))
             })
@@ -4025,7 +3974,7 @@ class MainActivity : Activity() {
                 }
             }
             textSize = 17f
-            setTypeface(null, 1)
+            setTypeface(null, android.graphics.Typeface.BOLD)
             setTextColor(warnaTeks)
             setPadding(0, dp(20), 0, dp(10))
         })
@@ -4097,7 +4046,7 @@ class MainActivity : Activity() {
             text = judulHalaman
             textSize = 20f
             setTextColor(if (temaGelap) warnaTeks else Color.BLACK)
-            setTypeface(null, 1)
+            setTypeface(null, android.graphics.Typeface.BOLD)
             gravity = Gravity.CENTER
         })
 
@@ -4162,7 +4111,7 @@ class MainActivity : Activity() {
                     addView(TextView(this@MainActivity).apply {
                         text = terjemahUi(info.second)
                         textSize = 13f
-                        setTypeface(null, 1)
+                        setTypeface(null, android.graphics.Typeface.BOLD)
                         setTextColor(aksen)
                     })
                     addView(TextView(this@MainActivity).apply {
@@ -4370,7 +4319,7 @@ class MainActivity : Activity() {
             text = "Daftar satuan (${daftarSatuan.size})"
             textSize = 17f
             setTextColor(warnaTeks)
-            setTypeface(null, 1)
+            setTypeface(null, android.graphics.Typeface.BOLD)
             setPadding(0, dp(16), 0, dp(8))
         })
 
@@ -4405,7 +4354,7 @@ class MainActivity : Activity() {
                 }
                 textSize = 17f
                 setTextColor(warnaTeks)
-                setTypeface(null, 1)
+                setTypeface(null, android.graphics.Typeface.BOLD)
             })
 
             kartu.addView(TextView(this).apply {
@@ -5251,41 +5200,51 @@ class MainActivity : Activity() {
             .setTitle(terjemahUi("PILIH FORMAT LAPORAN"))
             .setItems(pilihan) { _, posisi ->
                 val format = pilihan[posisi]
-                try {
-                    val file = when (format) {
-                        "PDF" -> buatPdfLaporan()
-                        "DOCX" -> buatDocxLaporan()
-                        else -> buatPngLaporan()
+                Toast.makeText(
+                    this,
+                    "Menyiapkan laporan $format...",
+                    Toast.LENGTH_SHORT
+                ).show()
+
+                Thread {
+                    try {
+                        val file = when (format) {
+                            "PDF" -> buatPdfLaporan()
+                            "DOCX" -> buatDocxLaporan()
+                            else -> buatPngLaporan()
+                        }
+
+                        val folderArsip = if (format == "DOCX") "Dokumen" else "Laporan"
+                        val pesanArsip = try {
+                            val arsip = arsipkanFileEkspor(file, folderArsip)
+                            "Arsip $format tersimpan: ${arsip.name}"
+                        } catch (e: Exception) {
+                            "Arsip otomatis gagal: ${e.message}. File sementara tetap tersedia."
+                        }
+
+                        jalankanDiUiJikaAktif {
+                            Toast.makeText(
+                                this,
+                                pesanArsip,
+                                Toast.LENGTH_LONG
+                            ).show()
+                            pilihAksiEkspor(file, format)
+                        }
+                    } catch (e: Exception) {
+                        jalankanDiUiJikaAktif {
+                            Toast.makeText(
+                                this, "Gagal membuat $format: ${e.message}",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
                     }
-                    pilihAksiEkspor(file, format)
-                } catch (e: Exception) {
-                    Toast.makeText(
-                        this, "Gagal membuat $format: ${e.message}",
-                        Toast.LENGTH_LONG
-                    ).show()
-                }
+                }.start()
             }
             .setNegativeButton("BATAL", null)
             .show()
     }
 
     private fun pilihAksiEkspor(file: File, format: String) {
-        try {
-            val folderArsip = if (format == "DOCX") "Dokumen" else "Laporan"
-            val arsip = arsipkanFileEkspor(file, folderArsip)
-            Toast.makeText(
-                this,
-                "Arsip $format tersimpan: ${arsip.name}",
-                Toast.LENGTH_LONG
-            ).show()
-        } catch (e: Exception) {
-            Toast.makeText(
-                this,
-                "Arsip otomatis gagal: ${e.message}. File sementara tetap tersedia.",
-                Toast.LENGTH_LONG
-            ).show()
-        }
-
         val mime = when (format) {
             "PDF" -> "application/pdf"
             "DOCX" -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
@@ -5440,9 +5399,81 @@ class MainActivity : Activity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
 
+        if (requestCode == 904) {
+            val sumber = fileBackupTertunda
+            val hashDiharapkan = hashBackupTertunda
+            fileBackupTertunda = null
+            hashBackupTertunda = null
+
+            if (resultCode == Activity.RESULT_OK && data?.data != null && sumber != null) {
+                val tujuan = data.data!!
+                Thread {
+                    try {
+                        contentResolver.openOutputStream(tujuan)?.use { output ->
+                            sumber.inputStream().use { input -> input.copyTo(output) }
+                            output.flush()
+                        } ?: throw IllegalStateException("Lokasi penyimpanan tidak tersedia")
+
+                        val hashHasil = contentResolver.openInputStream(tujuan)?.use {
+                            sha256Stream(it)
+                        } ?: throw IllegalStateException("Backup hasil tidak dapat diverifikasi")
+
+                        if (hashDiharapkan != null && hashHasil != hashDiharapkan) {
+                            throw IllegalStateException("Checksum backup tidak cocok")
+                        }
+
+                        jalankanDiUiJikaAktif {
+                            Toast.makeText(
+                                this,
+                                "Backup database berhasil disimpan dan terverifikasi.",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    } catch (e: Exception) {
+                        jalankanDiUiJikaAktif {
+                            Toast.makeText(
+                                this,
+                                "Gagal menyimpan backup: ${e.message}",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    } finally {
+                        sumber.delete()
+                    }
+                }.start()
+            } else {
+                sumber?.delete()
+                if (resultCode != Activity.RESULT_OK) {
+                    Toast.makeText(
+                        this,
+                        "Backup dibatalkan.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+        }
+
         if (requestCode == 903) {
             if (resultCode == Activity.RESULT_OK && data?.data != null) {
-                pulihkanDatabaseDariUri(data.data!!)
+                val uri = data.data!!
+                Toast.makeText(
+                    this,
+                    "Memulihkan database...",
+                    Toast.LENGTH_SHORT
+                ).show()
+                Thread {
+                    try {
+                        pulihkanDatabaseDariUri(uri)
+                    } catch (e: Exception) {
+                        jalankanDiUiJikaAktif {
+                            Toast.makeText(
+                                this,
+                                "Pemulihan gagal: ${e.message ?: e.javaClass.simpleName}",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    }
+                }.start()
             }
         }
 
@@ -5450,28 +5481,42 @@ class MainActivity : Activity() {
             val sumber = fileStrukTertunda
             fileStrukTertunda = null
             if (resultCode == Activity.RESULT_OK && data?.data != null && sumber != null) {
-                try {
-                    contentResolver.openOutputStream(data.data!!)?.use { output ->
-                        sumber.inputStream().use { input -> input.copyTo(output) }
-                    } ?: throw IllegalStateException("Lokasi penyimpanan tidak tersedia")
-                    Toast.makeText(this, "Struk PNG berhasil disimpan", Toast.LENGTH_LONG).show()
-                } catch (e: Exception) {
-                    Toast.makeText(this, "Gagal menyimpan struk: ${e.message}", Toast.LENGTH_LONG).show()
-                }
+                val tujuan = data.data!!
+                Thread {
+                    try {
+                        contentResolver.openOutputStream(tujuan)?.use { output ->
+                            sumber.inputStream().use { input -> input.copyTo(output) }
+                        } ?: throw IllegalStateException("Lokasi penyimpanan tidak tersedia")
+                        jalankanDiUiJikaAktif {
+                            Toast.makeText(this, "Struk PNG berhasil disimpan", Toast.LENGTH_LONG).show()
+                        }
+                    } catch (e: Exception) {
+                        jalankanDiUiJikaAktif {
+                            Toast.makeText(this, "Gagal menyimpan struk: ${e.message}", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }.start()
             }
         }
         if (requestCode == 901) {
             val sumber = fileEksporTertunda
             fileEksporTertunda = null
             if (resultCode == Activity.RESULT_OK && data?.data != null && sumber != null) {
-                try {
-                    contentResolver.openOutputStream(data.data!!)?.use { output ->
-                        sumber.inputStream().use { input -> input.copyTo(output) }
-                    } ?: throw IllegalStateException("Lokasi penyimpanan tidak tersedia")
-                    Toast.makeText(this, "Laporan berhasil disimpan", Toast.LENGTH_LONG).show()
-                } catch (e: Exception) {
-                    Toast.makeText(this, "Gagal menyimpan: ${e.message}", Toast.LENGTH_LONG).show()
-                }
+                val tujuan = data.data!!
+                Thread {
+                    try {
+                        contentResolver.openOutputStream(tujuan)?.use { output ->
+                            sumber.inputStream().use { input -> input.copyTo(output) }
+                        } ?: throw IllegalStateException("Lokasi penyimpanan tidak tersedia")
+                        jalankanDiUiJikaAktif {
+                            Toast.makeText(this, "Laporan berhasil disimpan", Toast.LENGTH_LONG).show()
+                        }
+                    } catch (e: Exception) {
+                        jalankanDiUiJikaAktif {
+                            Toast.makeText(this, "Gagal menyimpan: ${e.message}", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }.start()
             }
         }
     }
@@ -5492,7 +5537,7 @@ class MainActivity : Activity() {
         }
 
         try {
-            val adapter = BluetoothAdapter.getDefaultAdapter()
+            val adapter = adapterBluetooth()
             if (adapter == null) {
                 Toast.makeText(this, "Perangkat tidak mendukung Bluetooth", Toast.LENGTH_LONG).show()
                 return
@@ -5539,7 +5584,7 @@ class MainActivity : Activity() {
         }
 
         try {
-            val adapter = BluetoothAdapter.getDefaultAdapter()
+            val adapter = adapterBluetooth()
             if (adapter == null) {
                 Toast.makeText(this, "Perangkat tidak mendukung Bluetooth", Toast.LENGTH_LONG).show()
                 return
@@ -5623,7 +5668,7 @@ class MainActivity : Activity() {
         }
 
         try {
-            val adapter = BluetoothAdapter.getDefaultAdapter()
+            val adapter = adapterBluetooth()
             if (adapter == null) {
                 Toast.makeText(this, "Perangkat tidak mendukung Bluetooth", Toast.LENGTH_LONG).show()
                 return
@@ -5652,7 +5697,7 @@ class MainActivity : Activity() {
 
     private fun tampilkanDaftarPrinterStruk(transaksi: TransaksiDatabase) {
         try {
-            val adapter = BluetoothAdapter.getDefaultAdapter()
+            val adapter = adapterBluetooth()
             if (adapter == null) {
                 Toast.makeText(this, "Perangkat tidak mendukung Bluetooth", Toast.LENGTH_LONG).show()
                 return
@@ -5693,6 +5738,25 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun izinBluetoothConnectDiberikan(): Boolean {
+        return Build.VERSION.SDK_INT < 31 ||
+            checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) ==
+            PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun labelPrinter(printer: BluetoothDevice): String {
+        val nama = if (izinBluetoothConnectDiberikan()) {
+            try {
+                printer.name
+            } catch (_: SecurityException) {
+                null
+            }
+        } else {
+            null
+        }
+        return nama ?: printer.address
+    }
+
     private fun cetakStrukBluetooth(
         printer: BluetoothDevice,
         lebar: Int,
@@ -5728,8 +5792,12 @@ class MainActivity : Activity() {
             baris.add("DISKON    : ${rupiah.format(transaksi.diskon)}")
         }
         baris.add("TOTAL     : ${rupiah.format(transaksi.total)}")
-        baris.add("BAYAR     : ${rupiah.format(transaksi.bayar)}")
-        baris.add("KEMBALIAN : ${rupiah.format(transaksi.kembalian)}")
+        if (transaksi.bayar == 0L && transaksi.total > 0L) {
+            baris.add("PEMBAYARAN: TIDAK DIINPUT")
+        } else {
+            baris.add("BAYAR     : ${rupiah.format(transaksi.bayar)}")
+            baris.add("KEMBALIAN : ${rupiah.format(transaksi.kembalian)}")
+        }
         baris.add("=".repeat(lebar))
 
         Toast.makeText(this, "Menghubungkan ke printer...", Toast.LENGTH_SHORT).show()
@@ -5737,6 +5805,12 @@ class MainActivity : Activity() {
         Thread {
             var socket: BluetoothSocket? = null
             try {
+                if (Build.VERSION.SDK_INT >= 31 &&
+                    checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) !=
+                    PackageManager.PERMISSION_GRANTED
+                ) {
+                    throw SecurityException("Izin Bluetooth belum diberikan")
+                }
                 val uuid = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
                 socket = printer.createRfcommSocketToServiceRecord(uuid)
                 socket.connect()
@@ -5787,16 +5861,16 @@ class MainActivity : Activity() {
                 teks("")
                 output.flush()
 
-                runOnUiThread {
+                jalankanDiUiJikaAktif {
                     Toast.makeText(this, "Struk berhasil dikirim ke printer", Toast.LENGTH_LONG).show()
                     bukaHalaman(halamanAsal)
                 }
             } catch (e: Exception) {
-                runOnUiThread {
+                jalankanDiUiJikaAktif {
                     if (tampilkanPemilihJikaGagal) {
                         AlertDialog.Builder(this)
                             .setTitle(terjemahUi("PRINTER TIDAK TERHUBUNG"))
-                            .setMessage(terjemahUi("Gagal mencetak ke ${printer.name ?: printer.address}. Pilih printer lain?"))
+                            .setMessage(terjemahUi("Gagal mencetak ke ${labelPrinter(printer)}. Pilih printer lain?"))
                             .setPositiveButton("PILIH PRINTER LAIN") { _, _ ->
                                 tampilkanDaftarPrinterStruk(transaksi)
                             }
@@ -5839,6 +5913,12 @@ class MainActivity : Activity() {
         Thread {
             var socket: BluetoothSocket? = null
             try {
+                if (Build.VERSION.SDK_INT >= 31 &&
+                    checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) !=
+                    PackageManager.PERMISSION_GRANTED
+                ) {
+                    throw SecurityException("Izin Bluetooth belum diberikan")
+                }
                 val uuid = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
                 socket = printer.createRfcommSocketToServiceRecord(uuid)
                 socket.connect()
@@ -5879,7 +5959,7 @@ class MainActivity : Activity() {
                 teks("")
                 output.flush()
 
-                runOnUiThread {
+                jalankanDiUiJikaAktif {
                     Toast.makeText(
                         this,
                         "Laporan berhasil dikirim ke printer",
@@ -5887,7 +5967,7 @@ class MainActivity : Activity() {
                     ).show()
                 }
             } catch (e: Exception) {
-                runOnUiThread {
+                jalankanDiUiJikaAktif {
                     Toast.makeText(
                         this,
                         "Gagal mencetak: ${e.message}",
@@ -5904,43 +5984,53 @@ class MainActivity : Activity() {
     }
 
     private fun cetakLaporan() {
-        try {
-            val file = buatPdfLaporan()
+        Toast.makeText(
+            this,
+            "Menyiapkan PDF laporan...",
+            Toast.LENGTH_SHORT
+        ).show()
 
+        Thread {
             try {
-                val arsip = arsipkanFileEkspor(file, "Laporan")
-                Toast.makeText(
-                    this,
-                    "PDF laporan tersimpan: ${arsip.name}",
-                    Toast.LENGTH_SHORT
-                ).show()
+                val file = buatPdfLaporan()
+
+                val pesanArsip = try {
+                    val arsip = arsipkanFileEkspor(file, "Laporan")
+                    "PDF laporan tersimpan: ${arsip.name}"
+                } catch (e: Exception) {
+                    "Arsip PDF gagal: ${e.message}. PDF sementara tetap tersedia."
+                }
+
+                jalankanDiUiJikaAktif {
+                    Toast.makeText(
+                        this,
+                        pesanArsip,
+                        Toast.LENGTH_SHORT
+                    ).show()
+
+                    val uri = FileProvider.getUriForFile(
+                        this,
+                        "$packageName.fileprovider",
+                        file
+                    )
+
+                    val intent = Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(uri, "application/pdf")
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+
+                    startActivity(Intent.createChooser(intent, "Buka atau cetak laporan"))
+                }
             } catch (e: Exception) {
-                Toast.makeText(
-                    this,
-                    "Arsip PDF gagal: ${e.message}. PDF sementara tetap tersedia.",
-                    Toast.LENGTH_LONG
-                ).show()
+                jalankanDiUiJikaAktif {
+                    Toast.makeText(
+                        this,
+                        "Gagal membuka laporan: ${e.message}",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
             }
-
-            val uri = FileProvider.getUriForFile(
-                this,
-                "$packageName.fileprovider",
-                file
-            )
-
-            val intent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(uri, "application/pdf")
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-
-            startActivity(Intent.createChooser(intent, "Buka atau cetak laporan"))
-        } catch (e: Exception) {
-            Toast.makeText(
-                this,
-                "Gagal membuka laporan: ${e.message}",
-                Toast.LENGTH_LONG
-            ).show()
-        }
+        }.start()
     }
 
     override fun onDestroy() {

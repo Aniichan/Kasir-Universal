@@ -5,8 +5,6 @@ import android.os.Build
 import android.util.Base64
 import java.security.MessageDigest
 import java.security.SecureRandom
-import javax.crypto.SecretKeyFactory
-import javax.crypto.spec.PBEKeySpec
 
 class AkunLokal(context: Context) {
 
@@ -35,20 +33,7 @@ class AkunLokal(context: Context) {
             "PBKDF2WithHmacSHA1"
         }
 
-        val spec = PBEKeySpec(
-            password.toCharArray(),
-            salt,
-            120000,
-            256
-        )
-
-        return try {
-            SecretKeyFactory.getInstance(algoritma)
-                .generateSecret(spec)
-                .encoded
-        } finally {
-            spec.clearPassword()
-        }
+        return PasswordHash.hash(password, salt, algoritma)
     }
 
     fun daftar(username: String, password: String): Boolean {
@@ -96,6 +81,12 @@ class AkunLokal(context: Context) {
         } catch (_: Exception) {
             false
         }
+    }
+
+    fun resetAkun() {
+        prefs.edit()
+            .clear()
+            .apply()
     }
 
     fun gantiUsername(

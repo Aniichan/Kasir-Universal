@@ -477,35 +477,11 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(
         val jam = jamReset.coerceIn(0, 23)
         val menit = menitReset.coerceIn(0, 59)
 
-        fun awalHari(waktu: Long): Long {
-            val kalender = java.util.Calendar.getInstance()
-            kalender.timeInMillis = waktu
-            kalender.set(java.util.Calendar.HOUR_OF_DAY, jam)
-            kalender.set(java.util.Calendar.MINUTE, menit)
-            kalender.set(java.util.Calendar.SECOND, 0)
-            kalender.set(java.util.Calendar.MILLISECOND, 0)
+        fun awalHari(waktu: Long): Long =
+            KasirCalculations.awalHariOperasional(waktu, jam, menit)
 
-            if (waktu < kalender.timeInMillis) {
-                kalender.add(java.util.Calendar.DAY_OF_MONTH, -1)
-            }
-
-            return kalender.timeInMillis
-        }
-
-        fun resetBerikutnya(waktu: Long): Long {
-            val kalender = java.util.Calendar.getInstance()
-            kalender.timeInMillis = waktu
-            kalender.set(java.util.Calendar.HOUR_OF_DAY, jam)
-            kalender.set(java.util.Calendar.MINUTE, menit)
-            kalender.set(java.util.Calendar.SECOND, 0)
-            kalender.set(java.util.Calendar.MILLISECOND, 0)
-
-            if (kalender.timeInMillis <= waktu) {
-                kalender.add(java.util.Calendar.DAY_OF_MONTH, 1)
-            }
-
-            return kalender.timeInMillis
-        }
+        fun resetBerikutnya(waktu: Long): Long =
+            KasirCalculations.resetBerikutnya(waktu, jam, menit)
 
         val db = writableDatabase
         db.beginTransaction()
@@ -845,18 +821,9 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(
                 daftar.add(produk)
             }
 
-            if (diskon < 0 || diskon > total) {
-                throw IllegalArgumentException("Diskon tidak valid")
-            }
-
             val subtotal = total
-            total = subtotal - diskon
-
-            if (bayar < 0 || (bayar > 0 && bayar < total)) {
-                throw IllegalArgumentException("Uang pembayaran kurang")
-            }
-
-            val kembalian = if (bayar == 0L) 0L else bayar - total
+            total = KasirCalculations.totalSetelahDiskon(subtotal, diskon)
+            val kembalian = KasirCalculations.kembalian(bayar, total)
             val sekarang = System.currentTimeMillis()
             val nomor = "KS" + java.util.UUID.randomUUID()
                 .toString().replace("-", "").take(12).uppercase()
@@ -1826,15 +1793,14 @@ class DatabaseHelper(context: Context) : SQLiteOpenHelper(
             )
             val jumlahTerjualValid = jumlahSemuaTerjual
 
-            val alokasiDiskonKumulatif = if (
-                jumlahDireturSetelah == jumlahTerjualValid
-            ) {
-                java.math.BigInteger.valueOf(diskonAwal)
-            } else {
-                java.math.BigInteger.valueOf(diskonAwal)
-                    .multiply(returnedGrossAfter)
-                    .divide(totalKotorTransaksi)
-            }.longValueExact()
+            val alokasiDiskonKumulatif =
+                KasirCalculations.alokasiDiskonReturKumulatif(
+                    diskonAwal = diskonAwal,
+                    returnedGrossAfter = returnedGrossAfter,
+                    totalKotorTransaksi = totalKotorTransaksi,
+                    jumlahDireturSetelah = jumlahDireturSetelah,
+                    jumlahTerjualValid = jumlahTerjualValid
+                )
 
             val alokasiDiskonKaliIni = Math.subtractExact(
                 alokasiDiskonKumulatif, alokasiDiskonSebelumnya
